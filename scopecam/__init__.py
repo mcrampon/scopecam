@@ -1,2 +1,2 @@
 APP_ID = "io.github.mcrampon.Scopecam"
-VERSION = "0.1.4"
+VERSION = "0.1.5"
