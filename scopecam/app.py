@@ -244,6 +244,14 @@ class ScopecamApp(Adw.Application):
         cfg = self.config
         cursor = CURSOR_EMBEDDED if cfg.screencast_pointer else CURSOR_HIDDEN
         holder = {}
+        if target.kind == "window" and self.backend.name == "gnome":
+            # Mutter's window streams only send a frame when the window's content changes,
+            # not when just the pointer moves over it, so the pointer jumped around. Record
+            # the area the window covers instead (overlapping windows get recorded too, and
+            # the area doesn't follow the window if it moves).
+            area = target.rect.intersect(desktop_rect())
+            if area:
+                target = Target("area", area)
 
         def on_closed():
             # The capture was stopped from outside (e.g. the system's sharing indicator).

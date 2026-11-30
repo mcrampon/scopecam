@@ -53,7 +53,7 @@ To stop a recording, use any of:
 
 | | GNOME backend | Portal backend (any desktop) |
 |---|---|---|
-| Capture | `org.gnome.Mutter.ScreenCast` (RecordArea / RecordMonitor / RecordWindow), no dialogs | ScreenCast + Screenshot portals, using the system picker |
+| Capture | `org.gnome.Mutter.ScreenCast`, no dialogs: RecordArea / RecordMonitor, RecordWindow for window screenshots. Window recordings record the area the window covers (window streams skip pointer-only updates), so overlapping windows are recorded and the area does not follow a moved window | ScreenCast + Screenshot portals, using the system picker |
 | Region / screen / window picking | Our own fullscreen picker over a frozen frame | Region: our picker, then crop. Window: system dialog |
 | Click highlights | Pointer position from the Shell extension | Not available (Wayland hides the pointer) |
 | Stop button | Top-bar indicator from the extension | Notification |
