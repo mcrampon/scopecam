@@ -137,6 +137,9 @@ class Recorder:
         # desktop. Windows stay in system memory: their crop meta doesn't survive GL upload.
         # If GPU buffers can't be negotiated, _fallback() rebuilds with system memory.
         self._dmabuf = not window
+        # Convert RGB to YUV on the GPU: GStreamer's CPU conversion rounds red and blue
+        # about 2 levels low (a faint green tint); GL's float maths is accurate.
+        self._gl = True
         self._flowing = False
         self._build()
 
@@ -165,9 +168,9 @@ class Recorder:
             f"{capture} ! queue max-size-buffers=3 max-size-time=0 max-size-bytes=0 leaky=downstream "
             "! videocrop name=crop ! videoscale add-borders=true ! capsfilter name=size "
             + ("! cairooverlay name=overlay " if self.overlay else "")
-            + f"! videoconvert chroma-mode=none dither=none n-threads={threads} ! video/x-raw,format={enc.raw_format} "
+            + self._to_yuv(enc.raw_format, threads)
             # Fill gaps (static screen) after conversion: duplicates are then free.
-            f"! videorate ! video/x-raw,framerate={fps}/1 ! {big_queue} name=encq "
+            + f"! videorate ! video/x-raw,framerate={fps}/1 ! {big_queue} name=encq "
             f"! {_video_encoder(self._encoding, fps)} ! queue ! mux."
         )
         parts = [video, f"{_muxer(enc.container)} ! filesink name=sink location={_quote(self.path)}"]
@@ -209,14 +212,28 @@ class Recorder:
         self._flowing = True
         return Gst.PadProbeReturn.REMOVE
 
+    def _to_yuv(self, raw_format, threads):
+        """RGB to the encoder's YUV format, always tagged BT.709 (whatever the size)."""
+        caps = f"video/x-raw,format={raw_format},colorimetry=bt709"
+        if not self._gl:
+            return f"! videoconvert chroma-mode=none dither=none n-threads={threads} ! {caps} "
+        gl = ("! glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709 "
+              "! gldownload ! video/x-raw,format=NV12,colorimetry=bt709 ")
+        # NV12 to I420 only moves chroma samples around: no rounding.
+        return gl if raw_format == "NV12" else gl + f"! videoconvert ! {caps} "
+
+    def _gpu(self):
+        return self._dmabuf or self._gl
+
     def _fallback(self, reason):
-        """GPU buffers didn't work out: rebuild the pipeline with system memory."""
-        if not self._dmabuf or self._flowing or self._stopping or self._done:
+        """GPU capture or conversion didn't work out: rebuild the pipeline on the CPU."""
+        if not self._gpu() or self._flowing or self._stopping or self._done:
             return False
-        print(f"scopecam: GPU capture unavailable ({reason}); using system memory")
+        print(f"scopecam: GPU path unavailable ({reason}); using the CPU")
         self.pipeline.set_state(Gst.State.NULL)
         self.pipeline.get_bus().remove_signal_watch()
         self._dmabuf = False
+        self._gl = False
         self._sized = False
         self._build()
         self.start()
@@ -301,11 +318,11 @@ class Recorder:
 
     def start(self):
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-            if self._dmabuf:
+            if self._gpu():
                 return self._fallback("pipeline did not start")
             self._finish("Could not start recording pipeline")
             return
-        if self._dmabuf:
+        if self._gpu():
             # Negotiation can also fail silently: no frame at all within a few seconds.
             pipeline = self.pipeline
             GLib.timeout_add_seconds(3, lambda: pipeline is self.pipeline and self._fallback("no frames"))
@@ -348,7 +365,7 @@ class Recorder:
         elif msg.type == Gst.MessageType.ERROR:
             err, dbg = msg.parse_error()
             src = msg.src.get_name() if msg.src else ""
-            if self._dmabuf and not self._flowing and not self._stopping:
+            if self._gpu() and not self._flowing and not self._stopping:
                 GLib.idle_add(self._fallback, err.message)
                 return
             if src == "vsrc" or (msg.src and msg.src.get_parent() and "vsrc" in msg.src.get_path_string()):
