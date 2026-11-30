@@ -129,23 +129,50 @@ class Recorder:
         self._done = False
         self._sized = False
         self._window_meta = False  # last crop meta seen (False: none yet)
+        self._fps = fps
+        self._encoding = encoding
+        self._audio = (desktop_audio, microphone)
+        # Region and screen recordings take GPU buffers (DMA-BUF), like GNOME's own recorder
+        # and OBS: Mutter then doesn't copy every frame back from the GPU while drawing the
+        # desktop. Windows stay in system memory: their crop meta doesn't survive GL upload.
+        # If GPU buffers can't be negotiated, _fallback() rebuilds with system memory.
+        self._dmabuf = not window
+        self._flowing = False
+        self._build()
 
-        # With an overlay, keep frames flowing at the target rate so animations are smooth
-        # on a static screen; otherwise once a second is enough.
-        src = pipewire_source(stream)
-        if overlay:
+    def _build(self):
+        enc = ENCODINGS[self._encoding]
+        fps, window = self._fps, self.window
+        threads = max(1, min(os.cpu_count() or 1, 16))
+        fmt = "BGRA" if window else "BGRx"
+        src = pipewire_source(self.stream)
+        if self.overlay:
+            # Keep frames flowing at the target rate so animations stay smooth on a static
+            # screen; otherwise once a second is enough.
             src = src.replace("keepalive-time=1000", f"keepalive-time={max(10, 1000 // fps)}")
+        if self._dmabuf:
+            capture = (f"{src} name=vsrc ! video/x-raw(memory:DMABuf) ! glupload ! glcolorconvert "
+                       "! video/x-raw(memory:GLMemory),format=BGRA ! gldownload ! video/x-raw,format=BGRA")
+        else:
+            # always-copy: hand Mutter its buffer back at once, so it never runs out of them.
+            capture = (f"{src} name=vsrc always-copy=true ! videoconvert chroma-mode=none dither=none "
+                       f"! video/x-raw,format={fmt}")
+        big_queue = "queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0"
         video = (
-            f"{src} name=vsrc ! videoconvert chroma-mode=none dither=none "
-            f"! video/x-raw,format={'BGRA' if window else 'BGRx'} "
+            # The capture thread only receives frames; a small leaky queue hands them to the
+            # processing thread, so slow processing drops an old frame instead of stalling
+            # capture (which is what made recordings choppy).
+            f"{capture} ! queue max-size-buffers=3 max-size-time=0 max-size-bytes=0 leaky=downstream "
             "! videocrop name=crop ! videoscale add-borders=true ! capsfilter name=size "
-            f"! videorate ! video/x-raw,framerate={fps}/1 "
-            + ("! cairooverlay name=overlay " if overlay else "")
-            + f"! videoconvert ! video/x-raw,format={enc.raw_format} ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 "
-            f"! {_video_encoder(encoding, fps)} ! queue ! mux."
+            + ("! cairooverlay name=overlay " if self.overlay else "")
+            + f"! videoconvert chroma-mode=none dither=none n-threads={threads} ! video/x-raw,format={enc.raw_format} "
+            # Fill gaps (static screen) after conversion: duplicates are then free.
+            f"! videorate ! video/x-raw,framerate={fps}/1 ! {big_queue} name=encq "
+            f"! {_video_encoder(self._encoding, fps)} ! queue ! mux."
         )
-        parts = [video, f"{_muxer(enc.container)} ! filesink name=sink location={_quote(path)}"]
+        parts = [video, f"{_muxer(enc.container)} ! filesink name=sink location={_quote(self.path)}"]
 
+        desktop_audio, microphone = self._audio
         sources = []
         if desktop_audio:
             sources.append(_audio_source("@DEFAULT_MONITOR@", f"asrc{len(sources)}"))
@@ -168,13 +195,32 @@ class Recorder:
             crop_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_window_buffer)
         else:
             crop_pad.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._on_event)
-        if overlay:
+        self.pipeline.get_by_name("encq").get_static_pad("sink").add_probe(
+            Gst.PadProbeType.BUFFER, self._on_first_frame)
+        if self.overlay:
             ov = self.pipeline.get_by_name("overlay")
-            ov.connect("draw", overlay.draw)
-            ov.connect("caps-changed", overlay.on_caps)
+            ov.connect("draw", self.overlay.draw)
+            ov.connect("caps-changed", self.overlay.on_caps)
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self._on_message)
+
+    def _on_first_frame(self, _pad, _info):
+        self._flowing = True
+        return Gst.PadProbeReturn.REMOVE
+
+    def _fallback(self, reason):
+        """GPU buffers didn't work out: rebuild the pipeline with system memory."""
+        if not self._dmabuf or self._flowing or self._stopping or self._done:
+            return False
+        print(f"scopecam: GPU capture unavailable ({reason}); using system memory")
+        self.pipeline.set_state(Gst.State.NULL)
+        self.pipeline.get_bus().remove_signal_watch()
+        self._dmabuf = False
+        self._sized = False
+        self._build()
+        self.start()
+        return False
 
     # --- geometry ---------------------------------------------------------------
 
@@ -255,7 +301,14 @@ class Recorder:
 
     def start(self):
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            if self._dmabuf:
+                return self._fallback("pipeline did not start")
             self._finish("Could not start recording pipeline")
+            return
+        if self._dmabuf:
+            # Negotiation can also fail silently: no frame at all within a few seconds.
+            pipeline = self.pipeline
+            GLib.timeout_add_seconds(3, lambda: pipeline is self.pipeline and self._fallback("no frames"))
 
     def stop(self):
         """Finish the file cleanly (EOS), then call on_finished.
@@ -295,6 +348,9 @@ class Recorder:
         elif msg.type == Gst.MessageType.ERROR:
             err, dbg = msg.parse_error()
             src = msg.src.get_name() if msg.src else ""
+            if self._dmabuf and not self._flowing and not self._stopping:
+                GLib.idle_add(self._fallback, err.message)
+                return
             if src == "vsrc" or (msg.src and msg.src.get_parent() and "vsrc" in msg.src.get_path_string()):
                 # Screen stream ended: keep what we have.
                 print(f"scopecam: video source error ({err.message}); finalising")
