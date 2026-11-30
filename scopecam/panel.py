@@ -19,7 +19,6 @@ CSS = b"""
 }
 .scopecam-shutter { min-width: 56px; min-height: 56px; border-radius: 999px; padding: 0; }
 .scopecam-shutter image { -gtk-icon-size: 24px; }
-.scopecam-panel expander-widget > title { padding: 4px 0; }
 """
 
 
@@ -73,13 +72,13 @@ class ControlPanel(Gtk.Box):
         top.append(close)
         self.append(top)
 
-        self.shutter = Gtk.Button(halign=Gtk.Align.CENTER, can_focus=False)
+        self.shutter = Gtk.Button(can_focus=False)
         self.shutter.add_css_class("scopecam-shutter")
         self.shutter.connect("clicked", lambda *_: selector.confirm())
-        self.append(self.shutter)
 
-        # Options, collapsed by default.
-        group = Adw.PreferencesGroup()
+        # Options, collapsed by default. They open upwards, above the shutter row, so the
+        # shutter and the Options button stay where they are.
+        group = Adw.PreferencesGroup(margin_bottom=4)
         self.shot_pointer = self._switch(group, "Show pointer", cfg.screenshot_pointer, tip="P")
         self.cast_pointer = self._switch(group, "Record pointer", cfg.screencast_pointer, tip="P")
         self.clicks = self._switch(group, "Highlight clicks", cfg.show_clicks)
@@ -100,10 +99,22 @@ class ControlPanel(Gtk.Box):
         self.delay.set_value(cfg.delay)
         self.delay.connect("notify::value", self._on_option)
         group.add(self.delay)
-        self.options = Gtk.Expander(label="Options", expanded=False)
-        group.set_margin_top(8)
-        self.options.set_child(group)
-        self.append(self.options)
+        self.options_revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+        self.options_revealer.set_child(group)
+        self.append(self.options_revealer)
+
+        # Shutter row: Options on the left, its top level with the shutter's top, right
+        # under the options it opens.
+        self.options_arrow = Gtk.Image(icon_name="pan-up-symbolic")
+        options_content = Gtk.Box(spacing=6)
+        options_content.append(Gtk.Label(label="Options"))
+        options_content.append(self.options_arrow)
+        self.options = Gtk.ToggleButton(child=options_content, valign=Gtk.Align.START, can_focus=False)
+        self.options.connect("toggled", self._on_options_toggled)
+        row = Gtk.CenterBox()
+        row.set_start_widget(self.options)
+        row.set_center_widget(self.shutter)
+        self.append(row)
         self._loading = False
 
     def _switch(self, group, title, active, tip=None):
@@ -115,6 +126,11 @@ class ControlPanel(Gtk.Box):
         return row
 
     # --- events -----------------------------------------------------------------------
+
+    def _on_options_toggled(self, button):
+        shown = button.get_active()
+        self.options_revealer.set_reveal_child(shown)
+        self.options_arrow.set_from_icon_name("pan-down-symbolic" if shown else "pan-up-symbolic")
 
     def set_mode(self, mode):
         self.mode.set_active_name(mode)
