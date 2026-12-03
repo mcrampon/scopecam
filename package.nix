@@ -24,7 +24,7 @@ let
 in
 python3Packages.buildPythonApplication {
   pname = "scopecam";
-  version = "0.1.5";
+  version = "0.1.6";
   pyproject = true;
 
   src = ./.;
