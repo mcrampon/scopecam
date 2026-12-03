@@ -11,15 +11,17 @@ from dataclasses import dataclass
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
 gi.require_foreign("cairo")
 import cairo  # noqa: E402
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 from .backends.base import Target  # noqa: E402
 from .geometry import Rect  # noqa: E402
 
 HANDLE = 10  # px around edges that grab for resizing
 MIN_SIZE = 4
+PANEL_GAP = 40  # default space between the control panel and the bottom of the screen
 
 CSS = b"""
 .scopecam-selector { background: black; }
@@ -366,6 +368,21 @@ class _View(Gtk.Window):
 
             self.panel = ControlPanel(selector)
             overlay.add_overlay(self.panel)
+            overlay.connect("get-child-position", self._place_panel)
+            self.overlay = overlay
+            offset = selector.app.config.panel_offset
+            ok = len(offset) == 2 and all(isinstance(v, (int, float)) for v in offset)
+            self.panel_offset = tuple(offset) if ok else (0, 0)
+            self._grab_start = None
+            self._last_click = 0
+            self._place_hint()
+            # On the window, so the drag offsets stay in window coordinates while the
+            # panel moves under the pointer.
+            grab = Gtk.GestureDrag()
+            grab.connect("drag-begin", self._grab_begin)
+            grab.connect("drag-update", self._grab_update)
+            grab.connect("drag-end", self._grab_end)
+            self.add_controller(grab)
         self.set_child(overlay)
 
         ox, oy = monitor.rect.x, monitor.rect.y
@@ -398,6 +415,79 @@ class _View(Gtk.Window):
         self.hint.set_label(self.selector.hint())
         if self.panel:
             self.panel.refresh()
+
+    # --- moving the control panel -----------------------------------------------------
+
+    def _panel_box(self, dx, dy):
+        """The panel's (x, y, w, h) for an offset from its default spot (bottom centre),
+        kept on screen. Anchored by its bottom edge: the options open upwards."""
+        width, height = self.overlay.get_width(), self.overlay.get_height()
+        nat = self.panel.get_preferred_size()[1]
+        w, h = min(nat.width, width), min(nat.height, height)
+        x = min(max((width - w) / 2 + dx, 0), width - w)
+        bottom = min(max(height - PANEL_GAP + dy, h), height)
+        return round(x), round(bottom - h), w, h
+
+    def _place_panel(self, _overlay, child, rect):
+        if child is not self.panel:
+            return False
+        rect.x, rect.y, rect.width, rect.height = self._panel_box(*self.panel_offset)
+        return True
+
+    def _set_panel_offset(self, dx, dy):
+        # Store the clamped offset, so dragging back from past an edge moves at once.
+        x, y, w, h = self._panel_box(dx, dy)
+        self.panel_offset = (x - (self.overlay.get_width() - w) / 2,
+                             y + h - (self.overlay.get_height() - PANEL_GAP))
+        self._place_hint()
+        self.overlay.queue_allocate()
+
+    def _place_hint(self):
+        # The hint goes at the top, unless the panel was moved up there.
+        height = self.monitor.rect.h
+        panel_up = height - PANEL_GAP + self.panel_offset[1] < height / 2
+        self.hint.set_valign(Gtk.Align.END if panel_up else Gtk.Align.START)
+        self.hint.set_margin_top(0 if panel_up else 24)
+        self.hint.set_margin_bottom(24 if panel_up else 0)
+
+    def _on_grip(self, x, y):
+        """Whether (x, y) is on the panel's handle or background, not on a control."""
+        widget = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while widget is not None and widget is not self.panel:
+            if isinstance(widget, (Gtk.Button, Gtk.ListBox, Adw.ToggleGroup)):
+                return False
+            widget = widget.get_parent()
+        return widget is self.panel
+
+    def _grab_begin(self, gesture, x, y):
+        if not self._on_grip(x, y):
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+            return
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._grab_start = self.panel_offset
+        for widget in (self.panel, self.panel.handle):
+            widget.set_cursor_from_name("grabbing")
+
+    def _grab_update(self, _gesture, dx, dy):
+        if self._grab_start:
+            self._set_panel_offset(self._grab_start[0] + dx, self._grab_start[1] + dy)
+
+    def _grab_end(self, _gesture, dx, dy):
+        if not self._grab_start:
+            return
+        self._grab_start = None
+        self.panel.set_cursor(None)
+        self.panel.handle.set_cursor_from_name("grab")
+        if abs(dx) < 3 and abs(dy) < 3:  # a click: a double one puts the panel back
+            now = GLib.get_monotonic_time()
+            double_click_ms = Gtk.Settings.get_default().props.gtk_double_click_time
+            if now - self._last_click < double_click_ms * 1000:
+                self._set_panel_offset(0, 0)
+                now = 0
+            self._last_click = now
+        cfg = self.selector.app.config
+        cfg.panel_offset = [round(v) for v in self.panel_offset]
+        cfg.save()
 
 
 _CURSORS = {

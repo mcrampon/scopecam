@@ -36,6 +36,7 @@ class Config:
     show_clicks: bool = True
     encoding: str = "h264"  # key of recorder.ENCODINGS
     last_region: list = field(default_factory=list)  # [x, y, w, h] in logical px
+    panel_offset: list = field(default_factory=list)  # [dx, dy] from the default spot, logical px
 
     # Preferences
     screenshot_dir: str = field(default_factory=default_screenshot_dir)

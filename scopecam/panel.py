@@ -1,7 +1,8 @@
 """Control panel shown at the bottom of the capture overlay (GNOME-style).
 
 Screenshot/screencast, region/screen/window, the shutter button, and the options,
-collapsed under "Options" by default.
+collapsed under "Options" by default. It can be dragged out of the way; the overlay
+places it (see selector._View).
 """
 
 import gi
@@ -24,8 +25,7 @@ CSS = b"""
 
 class ControlPanel(Gtk.Box):
     def __init__(self, selector):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=520,
-                         halign=Gtk.Align.CENTER, valign=Gtk.Align.END, margin_bottom=40)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=520)
         self.selector = selector
         self.app = selector.app
         cfg = self.app.config
@@ -104,7 +104,8 @@ class ControlPanel(Gtk.Box):
         self.append(self.options_revealer)
 
         # Shutter row: Options on the left, its top level with the shutter's top, right
-        # under the options it opens.
+        # under the options it opens. A drag handle on the right (the panel's background
+        # drags too; a double-click puts the panel back).
         self.options_arrow = Gtk.Image(icon_name="pan-up-symbolic")
         options_content = Gtk.Box(spacing=6)
         options_content.append(Gtk.Label(label="Options"))
@@ -114,6 +115,12 @@ class ControlPanel(Gtk.Box):
         row = Gtk.CenterBox()
         row.set_start_widget(self.options)
         row.set_center_widget(self.shutter)
+        self.handle = Gtk.Image(icon_name="list-drag-handle-symbolic", valign=Gtk.Align.START,
+                                halign=Gtk.Align.END, margin_top=8, margin_end=6,
+                                tooltip_text="Drag to move · Double-click to reset",
+                                cursor=Gdk.Cursor.new_from_name("grab"))
+        self.handle.add_css_class("dim-label")
+        row.set_end_widget(self.handle)
         self.append(row)
         self._loading = False
 

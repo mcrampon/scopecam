@@ -36,6 +36,7 @@ In the overlay:
 - R, S and W switch to region, screen and window.
 - P toggles the pointer.
 - In screen and window modes, a click selects and a double-click captures.
+- Drag the control panel by its handle (⠿) or its background to get it out of the way. It stays where you put it next time. Double-click the handle to put it back.
 
 The last region is preselected.
 
